@@ -1,120 +1,142 @@
-# Dockerfile.railway — Railway.app compatible build
-# Strips --mount=type=cache flags yang tidak support di Railway's BuildKit.
-#
-# Cara pakai:
-# 1. Taruh file ini di root repo fork kamu (rename jadi Dockerfile, atau)
-# 2. Di Railway: Settings → Build → Dockerfile Path → Dockerfile.railway
+# Dockerfile.railway — Railway.app compatible
+# Sama persis dengan Dockerfile asli, tapi semua --mount=type=cache dihapus
+# karena Railway BuildKit tidak support sintaks tersebut.
 
-# ── Stage 0: Frontend build ──────────────────────────────────
-FROM node:22-alpine AS web-builder
+# ── Stage 0: Frontend build ─────────────────────────────────────
+FROM node:22-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e AS web-node
 
-WORKDIR /web
-COPY web/package.json web/package-lock.json* ./
-RUN npm ci --ignore-scripts 2>/dev/null || npm install --ignore-scripts
-COPY web/ .
-RUN npm run build
+FROM rust:1.94-slim@sha256:da9dab7a6b8dd428e71718402e97207bb3e54167d37b5708616050b1e8f60ed6 AS web-builder
+WORKDIR /app
+COPY --from=web-node /usr/local/bin/node /usr/local/bin/node
+COPY --from=web-node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN apt-get update && apt-get install -y \
+        pkg-config \
+    && ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && rm -rf /var/lib/apt/lists/*
+COPY web/package.json web/package-lock.json web/
+RUN cd web && npm ci --ignore-scripts
+COPY . .
+RUN mkdir -p apps/tauri/src \
+    && echo "fn main() {}" > apps/tauri/src/main.rs \
+    && echo "fn main() {}" > apps/tauri/build.rs
+RUN cargo web build
 
-# ── Stage 1: Rust build ──────────────────────────────────────
-FROM rust:1.86-bookworm AS builder
+# ── Stage 1: Build ────────────────────────────────────────────
+FROM rust:1.94-slim@sha256:da9dab7a6b8dd428e71718402e97207bb3e54167d37b5708616050b1e8f60ed6 AS builder
 
 WORKDIR /app
-
 ARG ZEROCLAW_CARGO_FEATURES="channel-lark,whatsapp-web"
 
-# Install build dependencies
 RUN apt-get update && apt-get install -y \
-    pkg-config \
+        pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-# 1. Copy semua manifests & crates
+# 1. Copy manifests untuk cache dependencies
 COPY Cargo.toml Cargo.lock ./
-COPY crates/ crates/
+COPY --parents crates/*/Cargo.toml ./
+COPY --parents crates/aardvark-sys/build.rs ./
+COPY apps/tauri/Cargo.toml apps/tauri/Cargo.toml
+COPY tools/fill-translations/Cargo.toml tools/fill-translations/Cargo.toml
+COPY xtask/Cargo.toml xtask/Cargo.toml
 
-# Dummy targets supaya cargo bisa parse manifest
-RUN mkdir -p src benches \
+# Dummy targets untuk semua workspace members
+RUN mkdir -p src src/bin benches apps/tauri/src tools/fill-translations/src xtask/src/bin \
     && echo "fn main() {}" > src/main.rs \
     && echo "" > src/lib.rs \
-    && echo "fn main() {}" > benches/agent_benchmarks.rs
+    && echo "fn main() {}" > src/bin/zeroclaw-acp-bridge.rs \
+    && echo "fn main() {}" > benches/agent_benchmarks.rs \
+    && echo "fn main() {}" > apps/tauri/src/main.rs \
+    && echo "fn main() {}" > apps/tauri/build.rs \
+    && echo "fn main() {}" > tools/fill-translations/src/main.rs \
+    && echo "" > xtask/src/lib.rs \
+    && echo "fn main() {}" > xtask/src/bin/mdbook.rs \
+    && echo "fn main() {}" > xtask/src/bin/fluent.rs \
+    && echo "fn main() {}" > xtask/src/bin/web.rs \
+    && for d in crates/*/; do mkdir -p "${d}src" && printf '' > "${d}src/lib.rs"; done
 
-# Build dependencies dulu
+# Pre-fetch dependencies (tanpa cache mount)
 RUN if [ -n "$ZEROCLAW_CARGO_FEATURES" ]; then \
-        cargo build --release --locked --features "$ZEROCLAW_CARGO_FEATURES"; \
+      cargo build --release --locked --features "$ZEROCLAW_CARGO_FEATURES"; \
     else \
-        cargo build --release --locked; \
+      cargo build --release --locked; \
     fi
 
-RUN rm -rf src benches
+RUN rm -rf src benches crates xtask tools/fill-translations
 
-# 2. Copy source & build final binary
+# 2. Copy source asli & build binary final
 COPY src/ src/
 COPY benches/ benches/
-COPY build.rs ./
-COPY --from=web-builder /web/dist web/dist
+COPY crates/ crates/
+COPY xtask/ xtask/
+COPY tools/fill-translations/ tools/fill-translations/
+COPY *.rs .
+RUN touch src/main.rs
 
-RUN touch src/main.rs build.rs
-
-RUN if [ -n "$ZEROCLAW_CARGO_FEATURES" ]; then \
-        cargo build --release --locked --features "$ZEROCLAW_CARGO_FEATURES"; \
+RUN rm -rf target/release/.fingerprint/zeroclawlabs-* \
+           target/release/deps/zeroclawlabs-* \
+           target/release/incremental/zeroclawlabs-* \
+           target/release/.fingerprint/zeroclaw-* \
+           target/release/deps/zeroclaw_* \
+           target/release/incremental/zeroclaw_* \
+           target/release/.fingerprint/xtask-* \
+           target/release/deps/xtask-* \
+           target/release/.fingerprint/fill-translations-* \
+           target/release/deps/fill_translations-* && \
+    if [ -n "$ZEROCLAW_CARGO_FEATURES" ]; then \
+      cargo build --release --locked --features "$ZEROCLAW_CARGO_FEATURES"; \
     else \
-        cargo build --release --locked; \
+      cargo build --release --locked; \
     fi && \
     cp target/release/zeroclaw /app/zeroclaw && \
     strip /app/zeroclaw
 
-# Sanity check: pastikan binary tidak dummy
 RUN size=$(stat -c%s /app/zeroclaw) && \
-    if [ "$size" -lt 1000000 ]; then \
-        echo "ERROR: binary terlalu kecil (${size} bytes)" && exit 1; \
-    fi
+    if [ "$size" -lt 1000000 ]; then echo "ERROR: binary too small (${size} bytes)" && exit 1; fi
 
-# Buat default config (akan di-override oleh env vars saat runtime)
-RUN mkdir -p /zeroclaw-data/.zeroclaw /zeroclaw-data/workspace && \
+# Default config
+RUN mkdir -p /zeroclaw-data/.zeroclaw /zeroclaw-data/data && \
     printf '%s\n' \
-    'workspace_dir = "/zeroclaw-data/workspace"' \
-    'config_path = "/zeroclaw-data/.zeroclaw/config.toml"' \
-    'api_key = ""' \
-    'default_provider = "openrouter"' \
-    'default_model = "anthropic/claude-sonnet-4-20250514"' \
-    'default_temperature = 0.7' \
-    '' \
-    '[gateway]' \
-    'port = 42617' \
-    'host = "[::]"' \
-    'allow_public_bind = true' \
-    '' \
-    '[autonomy]' \
-    'level = "supervised"' \
-    'auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory_store", "web_search_tool", "web_fetch", "calculator", "glob_search", "content_search", "image_info", "weather", "git_operations"]' \
-    > /zeroclaw-data/.zeroclaw/config.toml && \
+        'api_key = ""' \
+        'default_provider = "openrouter"' \
+        'default_model = "anthropic/claude-sonnet-4-20250514"' \
+        'default_temperature = 0.7' \
+        '' \
+        '[gateway]' \
+        'port = 42617' \
+        'host = "[::]"' \
+        'allow_public_bind = true' \
+        'require_pairing = false' \
+        'web_dist_dir = "/usr/share/zeroclawlabs/web/dist"' \
+        '' \
+        '[risk_profiles.default]' \
+        'level = "supervised"' \
+        'auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory_store", "web_search_tool", "web_fetch", "calculator", "glob_search", "content_search", "image_info", "weather", "git_operations"]' \
+        > /zeroclaw-data/.zeroclaw/config.toml && \
     chown -R 65534:65534 /zeroclaw-data
 
 # ── Stage 2: Runtime ─────────────────────────────────────────
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim@sha256:f6e2cfac5cf956ea044b4bd75e6397b4372ad88fe00908045e9a0d21712ae3ba AS release
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash \
+RUN apt-get update && apt-get install -y \
     ca-certificates \
     curl \
-    git \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/zeroclaw /usr/local/bin/zeroclaw
 COPY --from=builder /zeroclaw-data /zeroclaw-data
+COPY --from=web-builder /app/web/dist /usr/share/zeroclawlabs/web/dist
 
 ENV LANG=C.UTF-8
-ENV ZEROCLAW_WORKSPACE=/zeroclaw-data/workspace
+ENV ZEROCLAW_DATA_DIR=/zeroclaw-data/data
 ENV HOME=/zeroclaw-data
-ENV ZEROCLAW_GATEWAY_PORT=42617
+ENV ZEROCLAW_gateway__port=42617
 
 WORKDIR /zeroclaw-data
-
 USER 65534:65534
-
-# Railway inject PORT env — expose keduanya
 EXPOSE 42617
-EXPOSE 3000
 
-HEALTHCHECK --interval=60s --timeout=10s --retries=3 --start-period=30s \
+HEALTHCHECK --interval=60s --timeout=10s --retries=3 --start-period=10s \
     CMD ["zeroclaw", "status", "--format=exit-code"]
 
 ENTRYPOINT ["zeroclaw"]
