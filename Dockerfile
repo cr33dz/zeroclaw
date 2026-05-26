@@ -26,9 +26,9 @@ RUN apt-get update && apt-get install -y \
     pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-# 1. Copy manifests dulu biar dependency layer ter-cache oleh Railway
+# 1. Copy semua manifests & crates
 COPY Cargo.toml Cargo.lock ./
-COPY crates/robot-kit/ crates/robot-kit/
+COPY crates/ crates/
 
 # Dummy targets supaya cargo bisa parse manifest
 RUN mkdir -p src benches \
@@ -36,7 +36,7 @@ RUN mkdir -p src benches \
     && echo "" > src/lib.rs \
     && echo "fn main() {}" > benches/agent_benchmarks.rs
 
-# Build dependencies dulu (tanpa cache mount)
+# Build dependencies dulu
 RUN if [ -n "$ZEROCLAW_CARGO_FEATURES" ]; then \
         cargo build --release --locked --features "$ZEROCLAW_CARGO_FEATURES"; \
     else \
@@ -48,9 +48,10 @@ RUN rm -rf src benches
 # 2. Copy source & build final binary
 COPY src/ src/
 COPY benches/ benches/
+COPY build.rs ./
 COPY --from=web-builder /web/dist web/dist
 
-RUN touch src/main.rs
+RUN touch src/main.rs build.rs
 
 RUN if [ -n "$ZEROCLAW_CARGO_FEATURES" ]; then \
         cargo build --release --locked --features "$ZEROCLAW_CARGO_FEATURES"; \
